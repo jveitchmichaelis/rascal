@@ -651,6 +651,39 @@ def plot_search_space(
             return fig.to_json()
 
 
+def _fit_matches(calibrator, fit_coeff, tolerance):
+    """Select the same peak/line pairs for both plotting backends."""
+    atlas = calibrator.atlas
+    lines = np.asarray(atlas.get_lines()) if atlas is not None else np.array([])
+    elements = dict(zip(lines, atlas.get_elements())) if atlas is not None else {}
+
+    # A closer line need not be the one used by the fit. In particular, a
+    # rejected peak may be closer to a line already assigned to another peak.
+    if len(calibrator.matched_peaks) and np.array_equal(fit_coeff, calibrator.fit_coeff):
+        peaks = np.asarray(calibrator.matched_peaks)
+        reference = np.asarray(calibrator.matched_atlas)
+        if peaks.shape != reference.shape:
+            raise ValueError("Matched peaks and wavelengths must have the same shape.")
+    else:
+        # Independently supplied coefficients have no stored assignments.
+        peaks = np.asarray(calibrator.peaks) if lines.size else np.array([])
+        reference = None
+
+    model = calibrator.polyval(peaks, fit_coeff)
+    if reference is None:
+        reference = np.asarray([lines[np.argmin(np.abs(lines - x))] for x in model])
+
+    residual = model - reference
+    keep = np.abs(residual) < tolerance
+    labels = []
+    for x, wavelength in zip(model[keep], reference[keep]):
+        calibrator.logger.info("Peak at %s A matched to %s A", x, wavelength)
+        element = elements.get(wavelength)
+        labels.append(f"{element}:{wavelength:.2f}" if element else f"{wavelength:.2f}")
+
+    return peaks[keep], model[keep], residual[keep], labels
+
+
 def plot_fit(
     calibrator,
     fit_coeff,
@@ -676,8 +709,10 @@ def plot_fit(
     spectrum: 1D numpy array (N)
         Array of length N pixels
     tolerance: float (default: 5)
-        Absolute difference between model and fitted wavelengths in unit
-        of angstrom.
+        Only show pairs with an absolute residual below this value in angstroms.
+        Residuals are model minus atlas wavelength. The RMS uses the displayed
+        pairs. Set to np.inf to include all matched pairs. For coefficients
+        without stored matches, use the nearest atlas line for each peak.
     plot_atlas: boolean (default: True)
         Display all the relavent lines available in the atlas library.
     log_spectrum: boolean (default: False)
@@ -734,6 +769,17 @@ def plot_fit(
         text_box_pos = 0.5
 
     wave = calibrator.polyval(calibrator.pixel_list, fit_coeff)
+    fitted_peaks, x_fitted, fitted_diff, labels = _fit_matches(calibrator, fit_coeff, tolerance)
+    rms = np.sqrt(np.mean(fitted_diff**2)) if fitted_diff.size else None
+    extent = x_fitted if x_fitted.size else wave
+    x_range = [extent.min() * 0.95, extent.max() * 1.05]
+
+    if spectrum is not None:
+        # A manually supplied pair can lie outside the detector.
+        pixels = calibrator.pix_to_rawpix(fitted_peaks)
+        on_detector = (pixels >= 0) & (pixels < len(spectrum))
+        fitted_peaks_adu = np.full(fitted_peaks.shape, np.nan)
+        fitted_peaks_adu[on_detector] = np.asarray(spectrum)[pixels[on_detector].astype(int)]
 
     if calibrator.plot_with_matplotlib:
         _import_matplotlib()
@@ -754,10 +800,7 @@ def plot_fit(
             )
 
         # Plot the atlas
-        if plot_atlas:
-            # spec = SyntheticSpectrum(
-            #    fit, model_type='poly', degree=len(fit)-1)
-            # x_locs = spec.get_pixels(calibrator.atlas)
+        if plot_atlas and calibrator.atlas is not None:
             ax1.vlines(
                 calibrator.atlas.get_lines(),
                 0,
@@ -766,54 +809,17 @@ def plot_fit(
                 label="Given Lines",
             )
 
-        fitted_peaks = []
-        fitted_diff = []
-        all_diff = []
+        if spectrum is not None and fitted_peaks.size:
+            ax1.vlines(x_fitted, fitted_peaks_adu, vline_max, colors="C1", label="Fitted Peaks")
 
-        first_one = True
-        for p in calibrator.peaks:
-            x = calibrator.polyval(p, fit_coeff)
-            diff = calibrator.atlas.get_lines() - x
-            idx = np.argmin(np.abs(diff))
-            all_diff.append(diff[idx])
-
-            calibrator.logger.info("Peak at: {} A".format(x))
-
-            fitted_peaks.append(p)
-            fitted_diff.append(diff[idx])
-            calibrator.logger.info("- matched to {} A".format(calibrator.atlas.get_lines()[idx]))
-
-            if spectrum is not None:
-                if first_one:
-                    ax1.vlines(
-                        calibrator.polyval(p, fit_coeff),
-                        spectrum[calibrator.pix_to_rawpix(p).astype("int")],
-                        vline_max,
-                        colors="C1",
-                        label="Fitted Peaks",
-                    )
-                    first_one = False
-
-                else:
-                    ax1.vlines(
-                        calibrator.polyval(p, fit_coeff),
-                        spectrum[calibrator.pix_to_rawpix(p).astype("int")],
-                        vline_max,
-                        colors="C1",
-                    )
-
+        for x, label in zip(x_fitted, labels):
             ax1.text(
                 x - 3,
                 text_box_pos,
-                s="{}:{:1.2f}".format(
-                    calibrator.atlas.get_elements()[idx],
-                    calibrator.atlas.get_lines()[idx],
-                ),
+                s=label,
                 rotation=90,
                 bbox=dict(facecolor="white", alpha=1),
             )
-
-        rms = np.sqrt(np.mean(np.array(fitted_diff) ** 2.0))
 
         ax1.grid(linestyle=":")
         ax1.set_ylabel("Electron Count / e-")
@@ -828,36 +834,17 @@ def plot_fit(
         ax1.legend(loc="center right")
 
         # Plot the residuals
-        ax2.scatter(
-            calibrator.polyval(fitted_peaks, fit_coeff),
-            fitted_diff,
-            marker="+",
-            color="C1",
-        )
+        ax2.scatter(x_fitted, fitted_diff, marker="+", color="C1")
         ax2.hlines(0, wave.min(), wave.max(), linestyles="dashed")
-        ax2.hlines(
-            rms,
-            wave.min(),
-            wave.max(),
-            linestyles="dashed",
-            color="k",
-            label="RMS",
-        )
-        ax2.hlines(-rms, wave.min(), wave.max(), linestyles="dashed", color="k")
+        if rms is not None:
+            ax2.hlines([rms, -rms], wave.min(), wave.max(), linestyles="dashed", color="k", label="RMS")
+            ax2.legend()
         ax2.grid(linestyle=":")
-        ax2.set_ylabel("Residual / A")
-        ax2.legend()
-        """
-        ax2.text(
-            min(wave) + np.ptp(wave) * 0.05,
-            max(spectrum),
-            'RMS =' + str(rms)[:6]
-            )
-        """
+        ax2.set_ylabel("Residual (fit - atlas) / A")
 
         # Plot the polynomial
         ax3.scatter(
-            calibrator.polyval(fitted_peaks, fit_coeff),
+            x_fitted,
             fitted_peaks,
             marker="+",
             color="C1",
@@ -868,9 +855,7 @@ def plot_fit(
         ax3.set_xlabel("Wavelength / A")
         ax3.set_ylabel("Pixel")
         ax3.legend(loc="lower right")
-        w_min = calibrator.polyval(min(fitted_peaks), fit_coeff)
-        w_max = calibrator.polyval(max(fitted_peaks), fit_coeff)
-        ax3.set_xlim(w_min * 0.95, w_max * 1.05)
+        ax3.set_xlim(x_range)
 
         plt.tight_layout()
 
@@ -914,11 +899,6 @@ def plot_fit(
         else:
             spec_max = vline_max
 
-        fitted_peaks = []
-        fitted_peaks_adu = []
-        fitted_diff = []
-        all_diff = []
-
         for p in calibrator.peaks:
             x = calibrator.polyval(p, fit_coeff)
 
@@ -934,32 +914,13 @@ def plot_fit(
                 line=dict(color=pio.templates["CN"].layout.colorway[1], width=1),
             )
 
-            diff = calibrator.atlas.get_lines() - x
-            idx = np.argmin(np.abs(diff))
-            all_diff.append(diff[idx])
-
-            calibrator.logger.info("Peak at: {} A".format(x))
-
-            if np.abs(diff[idx]) < tolerance:
-                fitted_peaks.append(p)
-                if spectrum is not None:
-                    fitted_peaks_adu.append(spectrum[int(calibrator.pix_to_rawpix(p))])
-                fitted_diff.append(diff[idx])
-                calibrator.logger.info(
-                    "- matched to {} A".format(
-                        calibrator.atlas.get_lines()[idx]
-                    )
-                )
-
+        for x, label in zip(x_fitted, labels):
             fig.add_annotation(
                 x=x,
                 y=text_box_pos,
                 xref="x",
                 yref="y3",
-                text="{}:{:1.2f}".format(
-                    calibrator.atlas.get_elements()[idx],
-                    calibrator.atlas.get_lines()[idx],
-                ),
+                text=label,
                 textangle=-90,
                 showarrow=False,
                 bordercolor="#000000",
@@ -967,21 +928,19 @@ def plot_fit(
                 bgcolor="#FFFFFF",
             )
 
-        x_fitted = calibrator.polyval(fitted_peaks, fit_coeff)
-
-        fig.add_trace(
-            go.Scatter(
-                x=x_fitted,
-                y=fitted_peaks_adu,
-                mode="markers",
-                marker=dict(color=pio.templates["CN"].layout.colorway[1]),
-                yaxis="y3",
-                showlegend=False,
+        if spectrum is not None and fitted_peaks.size:
+            fig.add_trace(
+                go.Scatter(
+                    x=x_fitted,
+                    y=fitted_peaks_adu,
+                    mode="markers",
+                    marker=dict(color=pio.templates["CN"].layout.colorway[1]),
+                    yaxis="y3",
+                    showlegend=False,
+                )
             )
-        )
 
         # Middle plot - Residual plot
-        rms = np.sqrt(np.mean(np.array(fitted_diff) ** 2.0))
         fig.add_trace(
             go.Scatter(
                 x=x_fitted,
@@ -1002,26 +961,19 @@ def plot_fit(
                 showlegend=False,
             )
         )
-        fig.add_trace(
-            go.Scatter(
-                x=[wave.min(), wave.max()],
-                y=[rms, rms],
-                mode="lines",
-                line=dict(color="black", dash="dash"),
-                yaxis="y2",
-                showlegend=False,
-            )
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=[wave.min(), wave.max()],
-                y=[-rms, -rms],
-                mode="lines",
-                line=dict(color="black", dash="dash"),
-                yaxis="y2",
-                name="RMS",
-            )
-        )
+        if rms is not None:
+            for i, level in enumerate((rms, -rms)):
+                fig.add_trace(
+                    go.Scatter(
+                        x=[wave.min(), wave.max()],
+                        y=[level, level],
+                        mode="lines",
+                        line=dict(color="black", dash="dash"),
+                        yaxis="y2",
+                        name="RMS",
+                        showlegend=i == 0,
+                    )
+                )
 
         # Bottom plot - Polynomial fit for Pixel to Wavelength
         fig.add_trace(
@@ -1074,8 +1026,7 @@ def plot_fit(
         fig.update_layout(
             autosize=True,
             yaxis2=dict(
-                title="Residual / A",
-                range=[min(fitted_diff), max(fitted_diff)],
+                title="Residual (fit - atlas) / A",
                 domain=[0.33, 0.66],
                 showgrid=True,
             ),
@@ -1088,10 +1039,7 @@ def plot_fit(
             xaxis=dict(
                 title="Wavelength / A",
                 zeroline=False,
-                range=[
-                    calibrator.polyval(min(fitted_peaks), fit_coeff) * 0.95,
-                    calibrator.polyval(max(fitted_peaks), fit_coeff) * 1.05,
-                ],
+                range=x_range,
                 showgrid=True,
             ),
             hovermode="closest",

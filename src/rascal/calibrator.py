@@ -2140,8 +2140,10 @@ class Calibrator:
         spectrum: 1D numpy array (N)
             Array of length N pixels
         tolerance: float (default: 5)
-            Absolute difference between model and fitted wavelengths in unit
-            of angstrom.
+            Only show pairs with an absolute residual below this value in angstroms.
+            Residuals are model minus atlas wavelength. The RMS uses the displayed
+            pairs. Set to np.inf to include all matched pairs. For coefficients
+            without stored matches, use the nearest atlas line for each peak.
         plot_atlas: boolean (default: True)
             Display all the relavent lines available in the atlas library.
         log_spectrum: boolean (default: False)
